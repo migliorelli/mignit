@@ -1,0 +1,141 @@
+#!/usr/bin/env fish
+
+# find the mignit root even when called through the symlink
+set -g mg_root (path dirname (path dirname (path resolve (status filename))))
+set -p fish_function_path $mg_root/functions
+
+# names of every file on programs/
+function all_programs
+    for file in $mg_root/programs/*.fish
+        path change-extension '' (path basename $file)
+    end
+end
+
+# forget the last program and source the new one
+function load_program -a name
+    set -e -g desc
+    set -e -g method
+    set -e -g id
+    set -e -g deps
+    set -e -g ask
+    functions -e before custom_install after
+
+    set -l file $mg_root/programs/$name.fish
+    if not test -f $file
+        mg_msg "Unknown program: $name" >&2
+        return 1
+    end
+    source $file
+end
+
+# catch broken program files before installing anything
+function check_program -a name
+    if test "$method" = custom
+        functions -q custom_install; and return 0
+        mg_msg "$name: method custom needs a custom_install function" >&2
+    else if not functions -q mg_install_$method
+        mg_msg "$name: unknown method '$method'" >&2
+    else if not set -q id[1]
+        mg_msg "$name: missing id" >&2
+    else
+        return 0
+    end
+    return 1
+end
+
+# build $order so every dep comes before who needs it
+# $visiting holds the current chain, to catch loops
+function resolve -a name
+    contains -- $name $order; and return 0
+
+    if contains -- $name $visiting
+        mg_msg "Dependency loop: $visiting $name" >&2
+        return 1
+    end
+
+    load_program $name; and check_program $name; or return 1
+
+    # accepts "paru" or "paru.fish", the next load overwrites $deps
+    set -l children (string replace -r '\.fish$' '' -- $deps)
+
+    set -g -a visiting $name
+    for dep in $children
+        resolve $dep; or return 1
+    end
+    set -e visiting[-1]
+
+    set -g -a order $name
+end
+
+# before -> install -> after, stops on the first failure
+function install_program -a name
+    load_program $name; or return 1
+    mg_msg "Installing $name"
+
+    if functions -q before
+        before; or return 1
+    end
+
+    if test $method = custom
+        custom_install; or return 1
+    else
+        # picks mg_install_pacman, mg_install_aur, etc
+        mg_install_$method $id; or return 1
+    end
+
+    if functions -q after
+        after; or return 1
+    end
+end
+
+# resolve everything first, then install in order
+function install_all
+    set -g order
+    for name in $argv
+        set -g visiting
+        resolve $name; or return 1
+    end
+    mg_msg "Order: $order"
+
+    set -l failed
+    for name in $order
+        load_program $name
+
+        # skip if something it needs already failed
+        set -l broken
+        for dep in (string replace -r '\.fish$' '' -- $deps)
+            contains -- $dep $failed; and set -a broken $dep
+        end
+
+        if set -q broken[1]
+            mg_msg "Skipping $name, needs $broken" >&2
+            set -a failed $name
+        else if not install_program $name
+            set -a failed $name
+        end
+    end
+
+    if set -q failed[1]
+        mg_msg "Failed: $failed" >&2
+        return 1
+    end
+end
+
+# pick the subcommand
+switch "$argv[1]"
+    case list
+        for name in (all_programs)
+            load_program $name
+            printf '%-10s %-8s %-28s %s\n' $name "$method" "$desc" "$deps"
+        end
+    case install
+        set -l names $argv[2..]
+        if not set -q names[1]
+            mg_msg "Usage: mignit install name... | all" >&2
+            exit 1
+        end
+        test "$names" = all; and set names (all_programs)
+        install_all $names
+    case '*'
+        echo "Usage: mignit list | install name... | install all"
+end
